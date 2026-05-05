@@ -1,0 +1,169 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Helper for admin checks - only use in single doc operations, NOT list queries
+    function isAdmin() {
+      return isSignedIn() && (
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin') ||
+        request.auth.token.email == 'nothandosphe04@gmail.com'
+      );
+    }
+
+    // --- User Validation ---
+    function isValidUser(data) {
+      return data.keys().hasAll(['name', 'email', 'role', 'isActive']) &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 100 &&
+             data.email is string && data.email.size() <= 255 &&
+             data.role in ['farmer', 'admin'] &&
+             data.isActive is bool;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isOwner(userId) && isValidUser(incoming()) && (incoming().role == 'farmer' || request.auth.token.email == 'nothandosphe04@gmail.com');
+      allow update: if (isOwner(userId) || isAdmin()) && isValidUser(incoming()) && (
+        (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email'])) ||
+        isAdmin()
+      );
+      allow delete: if isAdmin();
+    }
+
+    // --- Farm Validation ---
+    function isValidFarm(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'isActive']) &&
+             data.ownerId == request.auth.uid &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 100 &&
+             data.isActive is bool;
+    }
+
+    // Admin version of farm validation - allows null owner
+    function isValidFarmAdmin(data) {
+      return data.keys().hasAll(['name', 'location', 'size', 'isActive']) &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 100 &&
+             data.size is number &&
+             data.location is string &&
+             data.isActive is bool;
+    }
+
+    match /farms/{farmId} {
+      allow get: if isSignedIn() && (isOwner(existing().ownerId) || isAdmin());
+      // Optimized list: resource.data check matches the query where(ownerId == auth.uid)
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && isValidId(farmId) && (
+        (isValidFarm(incoming())) || 
+        (isAdmin() && isValidFarmAdmin(incoming()))
+      );
+      allow update: if (isSignedIn() && (isOwner(existing().ownerId) || isAdmin())) && (
+         (isValidFarm(incoming()) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'location', 'sizeHectares', 'description', 'isActive'])) ||
+         (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'location', 'size', 'ownerId', 'isActive', 'updatedAt']))
+      );
+      allow delete: if isAdmin();
+    }
+
+    // --- ActivityLog Validation ---
+    function isValidActivity(data) {
+      return data.keys().hasAll(['recordedBy', 'type', 'date', 'cropName', 'isActive']) &&
+             data.recordedBy == request.auth.uid &&
+             data.type in ['planting', 'fertilising', 'pesticide', 'harvesting', 'irrigation', 'other'] &&
+             data.cropName is string && data.cropName.size() <= 100 &&
+             data.isActive is bool;
+    }
+
+    match /activityLogs/{logId} {
+      allow get: if isSignedIn() && (isOwner(existing().recordedBy) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.recordedBy == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(logId) && isValidActivity(incoming()) && 
+                    (incoming().farmId == "" || exists(/databases/$(database)/documents/farms/$(incoming().farmId)));
+      allow update: if (isSignedIn() && (isOwner(existing().recordedBy) || isAdmin())) && (
+        isValidActivity(incoming()) && incoming().diff(existing()).affectedKeys().hasOnly(['cropName', 'date', 'notes', 'quantity', 'unit', 'productUsed', 'type', 'location', 'farmId'])
+      );
+    }
+
+    // --- Roadmap & Steps ---
+    function isValidRoadmap(data) {
+      return data.keys().hasAll(['farmId', 'createdBy', 'title', 'cropName', 'plantingEnvironment', 'status', 'isActive']) &&
+             data.createdBy == request.auth.uid &&
+             data.plantingEnvironment in ['outdoor', 'indoor', 'greenhouse'] &&
+             data.status in ['draft', 'active', 'completed', 'archived'] &&
+             data.isActive is bool;
+    }
+
+    match /roadmaps/{roadmapId} {
+      allow get: if isSignedIn() && (isOwner(existing().createdBy) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.createdBy == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(roadmapId) && isValidRoadmap(incoming());
+      allow update: if (isSignedIn() && (isOwner(existing().createdBy) || isAdmin())) && (
+        isValidRoadmap(incoming()) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'title', 'isActive', 'additionalNotes'])
+      );
+    }
+
+    match /roadmapSteps/{stepId} {
+      // Steps are linked by roadmapId. We check parent roadmap ownership.
+      allow read: if isSignedIn() && (
+        get(/databases/$(database)/documents/roadmaps/$(existing().roadmapId)).data.createdBy == request.auth.uid || isAdmin()
+      );
+      allow create: if isSignedIn() && isValidId(stepId) && (
+        get(/databases/$(database)/documents/roadmaps/$(incoming().roadmapId)).data.createdBy == request.auth.uid || isAdmin()
+      );
+      allow update: if (isSignedIn() && (get(/databases/$(database)/documents/roadmaps/$(existing().roadmapId)).data.createdBy == request.auth.uid || isAdmin())) && (
+        incoming().diff(existing()).affectedKeys().hasOnly(['isCompleted'])
+      );
+    }
+
+    // --- Reminders ---
+    match /reminders/{reminderId} {
+      allow get: if isSignedIn() && (isOwner(existing().userId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(reminderId) && isOwner(incoming().userId);
+      allow update: if (isSignedIn() && (isOwner(existing().userId) || isAdmin())) && (
+        incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'isSent'])
+      );
+    }
+
+    // --- Course Guides ---
+    function isValidCourseGuide(data) {
+      return data.keys().hasAll(['uploadedBy', 'title', 'content', 'isActive', 'createdAt', 'updatedAt']) &&
+             data.uploadedBy == request.auth.uid &&
+             data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
+             data.content is string && data.content.size() > 0 && data.content.size() <= 100000 &&
+             data.isActive is bool;
+    }
+
+    match /courseGuides/{guideId} {
+      allow read: if isSignedIn();
+      allow create: if isAdmin() && isValidId(guideId) && isValidCourseGuide(incoming());
+      allow update: if isAdmin() && isValidCourseGuide(incoming()) && (
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'isActive', 'updatedAt'])
+      );
+      allow delete: if isAdmin();
+    }
+  }
+}

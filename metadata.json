@@ -1,0 +1,6 @@
+{
+  "name": "AgriRecord",
+  "description": "A mobile-first farm management app featuring AI-powered activity logging, planting roadmaps, and personalized agricultural recommendations.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": []
+}
